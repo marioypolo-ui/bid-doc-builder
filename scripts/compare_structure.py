@@ -5,11 +5,11 @@
 用途：验证框架阶段的拆册逻辑能否复现客观章节（册名与顺序），不看页数、不看内容。
 
 用法：
-    python compare_structure.py <招标文件.docx> <投标文件目录> [-o 报告.md]
+    python compare_structure.py <招标文件.docx|.pdf> <投标文件目录> [-o 报告.md]
 
 比对规则：
     1. 从招标文件定位「投标文件的构成」条款，抽出编号条目作为期望清单
-    2. 从目录读取 NN：册名.docx，跳过 00 封面／目录
+    2. 递归读取投标文件目录（支持分册/分部成文），跳过 00 封面／目录
     3. 名称归一化（去序号、去空格、去标点）后逐条匹配：完全相同 → 包含 → 相似度 ≥0.6
     4. 输出一对一匹配表，以及两侧未匹配项
 
@@ -18,16 +18,22 @@
 import sys
 import os
 import re
-import glob
 import difflib
+import argparse
 import docx
 
-COMPOSE = re.compile(r"投标文件的?构成|投标文件组成|投标文件应包括|投标文件由")
+_HERE = os.path.dirname(os.path.abspath(__file__))
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+
+from docx_utils import collect_docx  # noqa: E402
+
+COMPOSE = re.compile(r"(?:投标|响应|参选|申请)文件的?(?:构成|组成|应包括|由)")
 ITEM = re.compile(r"^[（(](\d+)[）)]\s*(.+)$|^(\d+)[.、]\s*(.+)$")
 CHAP = re.compile(r"^第[一二三四五六七八九十百]+章")
 NEXTSEC = re.compile(r"^\d+[.、]\s*[\u4e00-\u9fa5]{2,15}$")
 STRIP = re.compile(r"[\s：:、，,。.（）()【】\[\]“”\"'；;]")
-PREFIX = re.compile(r"^\d+[：:]")
+PREFIX = re.compile(r"^\d+(?:-\d+)?[：:\s]+")
 
 
 def norm(s):
@@ -37,9 +43,30 @@ def norm(s):
     return STRIP.sub("", s)
 
 
-def expected_items(src):
+def load_paras(src):
+    """招标文件段落：返回 [(i, text)]；支持 .docx 与 .pdf。"""
+    if src.lower().endswith(".pdf"):
+        try:
+            import pymupdf as fitz
+        except ImportError:
+            import fitz
+        doc = fitz.open(src)
+        paras = []
+        i = 0
+        for page in doc:
+            for line in page.get_text().split("\n"):
+                line = line.strip()
+                if line:
+                    paras.append((i, line))
+                    i += 1
+        doc.close()
+        return paras
     d = docx.Document(src)
-    paras = [(i, p.text.strip()) for i, p in enumerate(d.paragraphs) if p.text.strip()]
+    return [(i, p.text.strip()) for i, p in enumerate(d.paragraphs) if p.text.strip()]
+
+
+def expected_items(src):
+    paras = load_paras(src)
     start = None
     for i, t in paras:
         if COMPOSE.search(t) and len(t) < 200:
@@ -65,13 +92,14 @@ def expected_items(src):
 
 def actual_items(root):
     out = []
-    for f in sorted(glob.glob(os.path.join(root, "*.docx"))):
+    files, _ = collect_docx([root])
+    for f in files:
         name = os.path.basename(f)
-        if name.startswith("~$") or re.match(r"^00[：:]", name):
+        if re.match(r"^00[：:\s]", name):
             continue
         stem = os.path.splitext(name)[0]
         stem = PREFIX.sub("", stem)
-        m = re.match(r"^(\d+)", os.path.basename(f))
+        m = re.match(r"^(\d+)", name)
         out.append((int(m.group(1)) if m else 999, stem))
     out.sort()
     return out
@@ -101,6 +129,9 @@ def best_match(text, pool):
 
 
 def corpus(src):
+    """招标文件全文（归一化），用于判断多出的册是否有依据。"""
+    if src.lower().endswith(".pdf"):
+        return norm("\n".join(t for _, t in load_paras(src)))
     d = docx.Document(src)
     parts = [p.text for p in d.paragraphs]
     for t in d.tables:
@@ -111,12 +142,14 @@ def corpus(src):
 
 
 def main(argv):
-    args = [a for a in argv[1:] if not a.startswith("-")]
-    if len(args) < 2:
-        print(__doc__)
-        return 2
-    src, root = args[0], args[1]
-    out = argv[argv.index("-o") + 1] if "-o" in argv else None
+    ap = argparse.ArgumentParser(description="结构回放比对")
+    ap.add_argument("src", help="招标文件 .docx 或 .pdf")
+    ap.add_argument("root", help="投标文件目录")
+    ap.add_argument("-o", "--output", default=None)
+    args = ap.parse_args(argv[1:])
+
+    src, root = args.src, args.root
+    out = args.output
 
     exp = expected_items(src)
     act = actual_items(root)

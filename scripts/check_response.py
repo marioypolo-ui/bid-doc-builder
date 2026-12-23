@@ -3,35 +3,45 @@
 """响应表专项检查（只读）：响应列是否先引用原文、起手用语是否与表头一致。
 
 用法：
-    python check_response.py <目录或文件> [更多路径...] [--min-chars N] [--json]
+    python check_response.py <目录或文件> [更多路径...] [--min-chars N] [--json] [--all]
 
-判据（references/08 第 29、59 条）：
+判据（references/02 响应表口径）：
     1. 响应列须有起手用语——"我公司（完全）响应／承诺／应答"三种动词都认，
-       具体用哪个由招标文件的表头决定（表头写"承诺"就用承诺），不是一刀切
+       具体用哪个由招标文件的表头决定（表头写"承诺"就用承诺），不是一刀切；
+       起手只认"我公司"：起手写"我方"报错（报价/响应表引号外自称"我公司"）
     2. 要求列的开头一段原文，须原样出现在响应列里——证明引的是原文，不是转述
-    3. 起手动词与表头不一致的，作提示（可能逐行改了动词，应全表统一）
+    3. 要求列 ≥40 字时，还须校验末段切片与覆盖率（≥85%），防止只抄前半段被截断
+    4. 起手动词与表头不一致的，作提示（可能逐行改了动词，应全表统一）
+    5. 默认只检查文件名含 响应|偏离 或表头含"偏离"列的文件（跳过方案册，--all 强制全扫）
 
-退出码：0 未发现问题；1 有命中；2 参数或依赖错误。
+退出码：0 未发现问题；1 有命中；2 参数或依赖错误。目录扫描为全递归。
 """
 import sys
 import os
 import re
 import json
-import glob
+import argparse
 import unicodedata
+from collections import Counter
 
 try:
     import docx
 except ImportError:
     sys.exit("需要 python-docx：pip install python-docx")
 
+_HERE = os.path.dirname(os.path.abspath(__file__))
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+
+from docx_utils import collect_docx  # noqa: E402
+
 REQ_HINT = ("要求", "需求", "采购需求", "磋商文件要求", "招标文件要求")
-# 起手用语：动词随表头，三种都认
 VERB = re.compile(r"(我公司|我方)[^。；;\n]{0,8}?(响应|承诺|应答|答复)")
 VERB_ORDER = ("响应", "承诺", "应答", "答复")
 RESP_HINT = ("响应内容", "具体响应", "响应文件响应", "响应及承诺", "承诺事项",
              "承诺内容", "响应承诺", "响应", "应答", "答复")
 SKIP_ROW_HINT = ("商务部分", "服务部分", "技术部分", "资格部分", "价格部分")
+PLAN_LIKE = re.compile(r"方案|措施|机制|要点|制度|办法|流程|计划|预案|大纲|认识|理解|分析")
 
 
 def norm(s):
@@ -107,8 +117,17 @@ def check_table(t, tidx, path, min_chars):
             })
             continue
 
+        # 起手只认“我公司”：引号外“我方”报错（引号内原文豁免由调用方按需处理）
+        if vm.group(1) == "我方":
+            hits.append({
+                "level": "错误", "category": "响应表",
+                "rule": "响应列起手用语用了「我方」",
+                "loc": loc,
+                "match": vm.group(0),
+                "hint": "响应表引号外一律自称「我公司」（招标文件原文引用除外）",
+            })
+
         # 起手动词与表头是否一致（表头写"承诺"却通篇用"响应"）
-        # 表头同时含两个动词（如"响应及承诺"）时，用哪个都算对
         present = [v for v in VERB_ORDER if v in norm(header[resp_i])]
         want = present[0] if len(present) == 1 else None
         if want and vm.group(2) != want:
@@ -122,13 +141,11 @@ def check_table(t, tidx, path, min_chars):
             })
 
         # 取要求列的候选原文片段：整段、去掉条款号前缀后的正文
-        # 要求列常写成"第二章 …第 1 条：<原文>"，条款号不是要抄的部分
         cands = [req]
         for seg in re.split(r"[。；;]", req):
             if len(seg) < 8:
                 continue
             cands.append(seg)
-            # 归一化后冒号已变半角，两个都要认
             cuts = [m.start() for m in re.finditer(r"[:：]", seg)]
             for cut in cuts:
                 if cut <= 40:
@@ -154,6 +171,24 @@ def check_table(t, tidx, path, min_chars):
                 "hint": "要求列开头「%s…」未出现在响应列，核对是否整段照抄"
                         % max(cands, key=len).strip("：: ")[:24],
             })
+            continue
+
+        # 截断检测：长要求列须首段 + 末段都出现，且覆盖率 ≥85%
+        if len(req) >= 40:
+            tail = req[-20:]
+            cnt_req = Counter(req)
+            cnt_resp = Counter(resp)
+            covered = sum(min(n, cnt_resp[ch]) for ch, n in cnt_req.items())
+            ratio = covered / len(req) if req else 0
+            if tail not in resp or ratio < 0.85:
+                hits.append({
+                    "level": "错误", "category": "响应表",
+                    "rule": "响应列疑似截断或漏抄原文",
+                    "loc": loc,
+                    "match": "末段命中=%s，覆盖率=%.0f%%" % ("是" if tail in resp else "否", ratio * 100),
+                    "hint": "要求列较长时须整段照抄：首段与末段都应出现在响应列，"
+                            "要求列字符在响应列中的覆盖率须≥85%",
+                })
     return hits
 
 
@@ -171,44 +206,53 @@ def check_file(path, min_chars=20):
     return hits
 
 
-def collect(paths):
-    files = []
-    for p in paths:
-        if os.path.isdir(p):
-            for ext in ("*.docx",):
-                files.extend(glob.glob(os.path.join(p, ext)))
-                files.extend(glob.glob(os.path.join(p, "*", ext)))
-                files.extend(glob.glob(os.path.join(p, "*", "*", ext)))
-        elif os.path.isfile(p):
-            files.append(p)
-    return sorted(f for f in files if not os.path.basename(f).startswith("~$"))
+def has_deviation_header(path):
+    try:
+        d = docx.Document(path)
+    except Exception:
+        return False
+    for t in d.tables:
+        if not len(t.rows):
+            continue
+        head = " ".join(c.text for c in t.rows[0].cells)
+        if "偏离" in head:
+            return True
+    return False
 
 
 def main(argv):
-    args = [a for a in argv[1:] if not a.startswith("--")]
-    flags = {a for a in argv[1:] if a.startswith("--")}
-    if not args:
-        print(__doc__)
-        return 2
-    min_chars = 20
-    for i, a in enumerate(argv):
-        if a == "--min-chars" and i + 1 < len(argv):
-            min_chars = int(argv[i + 1])
+    ap = argparse.ArgumentParser(description="响应表专项检查（只读）")
+    ap.add_argument("paths", nargs="+")
+    ap.add_argument("--min-chars", type=int, default=20)
+    ap.add_argument("--json", action="store_true")
+    ap.add_argument("--all", action="store_true", help="全扫所有文件（默认只查响应/偏离相关）")
+    args = ap.parse_args(argv[1:])
 
-    files = collect(args)
+    files, locks = collect_docx(args.paths)
+    if locks:
+        for lk in locks:
+            print(f"[警告·锁文件] {lk}")
     if not files:
         print("没有找到 .docx")
         return 2
 
     all_hits, scanned, with_table = [], 0, 0
     for f in files:
+        base = os.path.basename(f)
+        is_plan = bool(PLAN_LIKE.search(base))
+        name_hit = bool(re.search(r"响应|偏离", base))
+        if not args.all:
+            if is_plan:
+                continue
+            if not name_hit and not has_deviation_header(f):
+                continue
         scanned += 1
-        hs = check_file(f, min_chars)
+        hs = check_file(f, args.min_chars)
         if hs:
             with_table += 1
         all_hits.extend(hs)
 
-    if "--json" in flags:
+    if args.json:
         print(json.dumps({"scanned": scanned, "hits": all_hits},
                          ensure_ascii=False, indent=1))
     else:

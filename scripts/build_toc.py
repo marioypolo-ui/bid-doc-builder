@@ -55,21 +55,33 @@ def parse_pagemap(path):
 
 
 def outline_titles(path, drop=None):
+    """取方案册一级标题展开目录。
+
+    现行大纲口径：册名 outlineLvl=0，章标题（一、二、）outlineLvl=1。
+    旧稿可能仍把章标题写成 0：当全文没有 1 级时回退读 0 级（册名首段已按 drop 排除）。
+    """
     d = docx.Document(path)
-    out = []
+    lv1, lv0 = [], []
     for p in d.paragraphs:
         pPr = p._p.pPr
         if pPr is None:
             continue
         el = pPr.find(OUTLINE)
-        if el is not None and el.get(qn("w:val")) == "0" and p.text.strip():
-            t = p.text.strip()
-            if t.startswith("附录"):
-                continue
-            if drop and t == drop:
-                continue
-            out.append(t)
-    return out
+        if el is None:
+            continue
+        val = el.get(qn("w:val"))
+        t = p.text.strip()
+        if not t:
+            continue
+        if t.startswith("附录"):
+            continue
+        if drop and t == drop:
+            continue
+        if val == "1":
+            lv1.append(t)
+        elif val == "0":
+            lv0.append(t)
+    return lv1 if lv1 else lv0
 
 
 def heading_pages(pdf_path, titles):
@@ -104,14 +116,19 @@ def add_entry(d, text, page, indent=False):
 
 
 def main(argv):
-    args = [a for a in argv[1:] if not a.startswith("-")]
-    if len(args) < 2:
-        print(__doc__)
-        return 2
-    root, pg = args[0], argv[argv.index("--pagemap") + 1]
-    out = argv[argv.index("-o") + 1] if "-o" in argv else os.path.join(root, "00：目录.docx")
-    expand = argv[argv.index("--expand") + 1] if "--expand" in argv else ""
-    note = argv[argv.index("--note") + 1] if "--note" in argv else ""
+    import argparse
+    ap = argparse.ArgumentParser(description="生成投标文件目录：册名 + 页码，可选展开方案册一级标题")
+    ap.add_argument("root", help="投标文件目录")
+    ap.add_argument("--pagemap", required=True, help="页码表.md（paginate.py 生成）")
+    ap.add_argument("-o", "--output", default=None, help="输出目录 docx")
+    ap.add_argument("--expand", default="", help="要展开一级标题的册序号，逗号分隔，如 12,13,14")
+    ap.add_argument("--note", default="", help="页码说明")
+    args = ap.parse_args(argv[1:])
+
+    root, pg = args.root, args.pagemap
+    out = args.output if args.output else os.path.join(root, "00：目录.docx")
+    expand = args.expand
+    note = args.note
     expand_set = {int(x) for x in expand.split(",") if x.strip().isdigit()}
 
     rows = [r for r in parse_pagemap(pg) if r["start"] is not None]
